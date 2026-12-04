@@ -72,6 +72,8 @@ If you call the API from a program instead of a browser, keep the cookie from th
 
 ### Responses
 
+Some responses need the user to finish signing in on another page. Since MDaemon 26.5.0, `/webmail/2fa`, `/webmail/2fasetup` and `/webmail/changepassword` are no longer pages: they only redirect to the `WorldClient.dll` pages below, using values the Webmail sign-in page saved in the browser. A sign-in made through the API does not save those values, so those addresses send the user to the sign-in page. Open the `WorldClient.dll` pages directly instead, with each value URL-encoded (`encodeURIComponent`). You can add `&Lang={language}` to show the page in a specific language.
+
 #### User is authenticated
 Store the session and open Webmail at `/webmail/mail`.
 ```
@@ -84,7 +86,7 @@ Store the session and open Webmail at `/webmail/mail`.
   }
 ```
 #### User must enter a Two Factor Authentication code
-The Webmail page for this is `/webmail/2fa`.
+Send the user to `/WorldClient.dll?View=TwoFactorAuth&Token={token}&User={user}`.
 ```
   {
     "authed": false,
@@ -98,7 +100,7 @@ The Webmail page for this is `/webmail/2fa`.
 This is also the response when the password has expired and the user has Two Factor Authentication enabled. The code must be verified before the password can be changed.
 
 #### User is authenticated but must set up Two Factor Authentication
-The Webmail page for this is `/webmail/2fasetup`.
+Send the user to `/WorldClient.dll?Session={session}&View=Options-Authentication&SetupTwoFactorAuth=Yes&Token={token}`. This page also needs the session cookie that the sign-in request set, so open it in the same browser, on the Webmail server's address.
 ```
   {
     "authed": true,
@@ -112,7 +114,7 @@ The Webmail page for this is `/webmail/2fasetup`.
   }
 ```
 #### User is not authenticated: the password has expired and must be changed before sign-in
-The Webmail page for this is `/webmail/changepassword`.
+Send the user to `/WorldClient.dll?View=ChangePassword&Token={token}&User={user}`.
 ```
   {
     "warning": "OldPassword",
@@ -197,5 +199,5 @@ For example, to base64 encode them (this works for any characters, unlike `btoa`
 
 ### Limitations
 
-- The sample `intranet.html` file does not have styling or handling of Two Factor Authentication, Change Password, or other features. When a sign-in needs one of these, it shows a message and a link to the Webmail sign-in page, where the user can sign in normally.
+- The sample `intranet.html` file does not have styling or handling of Two Factor Authentication, Change Password, or other features. When a sign-in needs one of these, it shows a message and a link to the Webmail sign-in page, where the user can sign in normally. To send the user straight to the right page instead, use the `WorldClient.dll` addresses listed under [Responses](#responses).
 - It tells the server that the user accepted the Terms of Use (`TERMS_OF_USE_ACKNOWLEDGED` in the file). If your domain requires the Terms of Use, show them on your intranet site before sending users to the page, or set the value to `false`.
