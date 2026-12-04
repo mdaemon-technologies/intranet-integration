@@ -4,6 +4,36 @@
     <meta charset="utf-8">
     <title>Intranet</title>
     <script type="text/javascript">
+      // This page signs a user in to MDaemon Webmail. Put it in MDaemon\WorldClient\HTML so it is
+      // served from the same origin as Webmail: see the Readme for why that is required.
+
+      // The sign-in request tells the server the user accepted the Terms of Use. If your domain
+      // requires them (TermsOfUseRequired), show the terms on your intranet site before sending
+      // users here, or set this to false so those users are refused with MustAcceptTermsOfUse.
+      const TERMS_OF_USE_ACKNOWLEDGED = true;
+
+      const ERROR_MESSAGES = {
+        InvalidUserOrPassword: "The email address or password is incorrect.",
+        InvalidCSRFToken: "The sign-in request could not be verified. Please try again.",
+        MustAcceptTermsOfUse: "You must accept the Terms of Use before signing in.",
+        NoEditPassword: "Your password has expired. Contact your administrator.",
+        RemoteAccessDenied: "Webmail access is not allowed from your location.",
+        UserDisabled: "This account is disabled.",
+        UserDoNotDisturb: "This account is in Do Not Disturb mode.",
+        AuthenticationFailed: "Sign-in failed. Please try again."
+      };
+
+      const WARNING_MESSAGES = {
+        TwoFactorAuthRequired: "This account uses Two-Factor Authentication.",
+        TwoFactorAuthSetupRequired: "This account must set up Two-Factor Authentication.",
+        OldPassword: "Your password has expired and must be changed."
+      };
+
+      // Change this if your intranet site encodes or encrypts the values it passes (see the Readme).
+      function decodeValue(value) {
+        return value;
+      }
+
       const getUuid = () => {
         const cryptoObj = window.crypto;
 
@@ -23,68 +53,131 @@
         }
       };
 
-      function SignIn(u, p) {
-        user = u || document.getElementById("user").value;
-        password = p || document.getElementById("password").value;
+      function showStatus(message, showWebmailLink) {
+        document.getElementById("status").textContent = message;
+        document.getElementById("webmailLink").hidden = !showWebmailLink;
+      }
 
-        var data = getUuid();
-        fetch(`/WorldClientAPI/settings?logon_settings=login_token&data=${data}`)
-          .then(res => res.json()).then(res => {
-            fetch(`/WorldClientAPI/authenticate/basic`, {
-              method: "POST",
-              headers: {
-                "Content-Type": "application/json"
-              },
-              body: JSON.stringify({
-                user,
-                password,
-                data,
-                terms_of_use_acknowledged: true
-              })
-            }).then(res => res.json()).then(res => {
-              sessionStorage.removeItem("wc_session_expired");
-              sessionStorage.setItem("session", res.session);
-              sessionStorage.setItem("user", res.user);
-              localStorage.setItem("wc_user", user);
-              sessionStorage.setItem("wc_csrf_token", res.csrf_token);
-              document.location.href = `/webmail/index.html`;
+      async function SignIn(u, p) {
+        const user = u || document.getElementById("user").value;
+        const password = p || document.getElementById("password").value;
+        if (!user || !password) {
+          showStatus("Enter your email address and password.", false);
+          return;
+        }
+
+        showStatus("Signing in...", false);
+
+        try {
+          // Step 1: ask for a one-use login cookie. The server needs it when [Session] UseCSRFTokens
+          // is enabled in WorldClient.ini, which is the default; requesting it otherwise does no harm.
+          const data = getUuid();
+          await fetch(`/WorldClientAPI/settings?logon_settings=login_token&data=${encodeURIComponent(data)}`);
+
+          // Step 2: sign in, sending the same data value back. The browser sends the cookie.
+          const response = await fetch("/WorldClientAPI/authenticate/basic", {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json"
+            },
+            body: JSON.stringify({
+              user,
+              password,
+              data,
+              terms_of_use_acknowledged: TERMS_OF_USE_ACKNOWLEDGED
             })
-          })
+          });
+
+          let res = {};
+          try {
+            res = await response.json();
+          } catch (e) {
+            // a refused request may have no JSON body
+          }
+
+          if (res.error) {
+            showStatus(ERROR_MESSAGES[res.error] || `Sign-in failed (${res.error}).`, false);
+            return;
+          }
+
+          // Two-Factor Authentication and expired passwords are not handled by this sample:
+          // send the user to the Webmail sign-in page, which handles them.
+          if (res.warning) {
+            showStatus(`${WARNING_MESSAGES[res.warning] || res.warning} Please sign in from the Webmail sign-in page.`, true);
+            return;
+          }
+
+          if (!response.ok || !res.authed || !res.session) {
+            showStatus("Sign-in failed. Please try again.", false);
+            return;
+          }
+
+          // Store the session where the Webmail app looks for it, then open Webmail.
+          sessionStorage.removeItem("wc_session_expired");
+          sessionStorage.setItem("session", res.session);
+          sessionStorage.setItem("user", (res.user || user).toLowerCase());
+          localStorage.setItem("wc_user", user.toLowerCase());
+          if (res.csrf_token) {
+            sessionStorage.setItem("wc_csrf_token", res.csrf_token);
+          }
+          document.location.href = "/webmail/index.html";
+        } catch (e) {
+          showStatus("Webmail could not be reached. Please try again.", false);
+        }
       }
 
-      window.onload = function () {
-        let user = "", password = "";
-        if (document.location.search.includes("user")) {
-          user = document.location.search.split("user=")[1].split("&")[0];
-          document.getElementById("user").value = user;
+      // Read user and password from the hash (#user=...&password=...) or the query string
+      // (?user=...&password=...), then remove them from the address bar and the browser history.
+      function readCredentials() {
+        const hash = new URLSearchParams(document.location.hash.slice(1));
+        const query = new URLSearchParams(document.location.search);
+        const user = hash.get("user") || query.get("user") || "";
+        const password = hash.get("password") || query.get("password") || "";
+
+        if (document.location.hash || document.location.search) {
+          history.replaceState(null, "", document.location.pathname);
         }
-        if (document.location.search.includes("password")) {
-          password = document.location.search.split("password=")[1].split("&")[0];
-          document.getElementById("password").value = password;
-        }
-        if (user && password) {
-          SignIn(user, password);
-        }
+
+        return {
+          user: user ? decodeValue(user) : "",
+          password: password ? decodeValue(password) : ""
+        };
       }
+
+      window.addEventListener("load", function () {
+        let credentials = { user: "", password: "" };
+        try {
+          credentials = readCredentials();
+        } catch (e) {
+          showStatus("The sign-in link is not valid.", false);
+        }
+
+        document.getElementById("user").value = credentials.user;
+        if (credentials.user && credentials.password) {
+          SignIn(credentials.user, credentials.password);
+        }
+      });
     </script>
   </head>
 
   <body>
     <h1>Sign-in to Webmail</h1>
-    <form>
+    <form onsubmit="SignIn(); return false;">
       <label for="user">Email:</label>
-      <input type="user" id="user" name="user" required>
+      <input type="text" id="user" name="user" autocomplete="username" required>
 
       <br>
 
       <label for="password">Password:</label>
-      <input type="password" id="password" name="password" required>
+      <input type="password" id="password" name="password" autocomplete="current-password" required>
 
       <br>
 
-      <button type="button" onclick="SignIn()">
+      <button type="submit">
         Sign-In
       </button>
     </form>
+    <p id="status" role="alert"></p>
+    <p id="webmailLink" hidden><a href="/webmail/">Go to the Webmail sign-in page</a></p>
   </body>
 </html>

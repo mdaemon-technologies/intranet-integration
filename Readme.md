@@ -2,44 +2,56 @@
 
 There are times that you want to integrate MDaemon Webmail Sign-In with your intranet site. This is a simple example of how to do that.
 
-## Server Setup for Intranet Site
-If you wish to provide access to the Webmail server from an intranet site without going to the MDaemon Webmail page, you could do so by adding features to your intranet site that use the WorldClientAPI.
+## How It Works
 
-In the file `MDaemon\WorldClient\Domains.ini` add the following setting line to the [Default:Settings] section:
+The sign-in itself must run on the Webmail server's own origin, because the Webmail app keeps its session in the browser's `sessionStorage` for that origin. So the integration has two parts:
+
+1. **`intranet.html`**, which you put on the Webmail server. It calls the WorldClient API to sign the user in, stores the session where Webmail expects it, and opens Webmail.
+2. **Your intranet site**, which opens `intranet.html` with the user's email address and password.
+
+See [Working Example](#working-example) to set it up.
+
+The WorldClient API Documentation is located at `MDaemon\Docs\API\WorldClient\WorldClientAPI.html`. The sign-in requests are described in `authenticate.html` in the same folder.
+
+## Server Setup
+
+### CSRF login tokens
+
+The `[Session] UseCSRFTokens` setting in `MDaemon\WorldClient\WorldClient.ini` is enabled by default. While it is enabled, signing in takes two requests to the server, and the second must carry a cookie set by the first. See [The Sign-In Requests](#the-sign-in-requests). `intranet.html` always makes both requests, so it works with the setting on or off. Leave it enabled.
+
+### Calling the API from another origin
+
+`intranet.html` runs on the Webmail server, so it needs no further setup. You only need the setting below if a page on another origin (such as your intranet site) calls the WorldClient API directly from the browser.
+
+In the file `MDaemon\WorldClient\Domains.ini` add the following setting line to the `[Default:Settings]` section:
 
 `WorldClientAPI:AllowTheseExternalOrigins=%HOSTS%`
 
-Where `%HOSTS%` is a semi-colon separated list of hosts to allow API access from.
+Where `%HOSTS%` is a list of the origins to allow API access from, separated by semi-colons or commas.
 
-Example: https://mail.mywebmailsite.com;https://mail.mywebmailsite2.com
+Example: `https://intranet.mywebmailsite.com;https://portal.mywebmailsite.com`
 
-Without this setting, only the web address being hosted by MDaemon Webmail will be able to access the API.
+The server ignores the `http://` or `https://` prefix, and an origin listed without a port is allowed on any port. Without this setting, only the web address being hosted by MDaemon Webmail will be able to access the API, and requests from other origins are refused with `404 Not Found`.
 
-The WorldClient API Documentation is located at `MDaemon\Docs\API\WorldClient\WorldClientAPI.html`
+**Signing in from another origin does not work while `UseCSRFTokens` is enabled.** The login cookie is `HttpOnly` and `SameSite=Strict`, and the server does not send `Access-Control-Allow-Credentials` on the authenticate route, so the browser will not complete the sign-in. Even with the setting disabled, the session would belong to the intranet page and not to Webmail, so it could not be used to open Webmail. Use `intranet.html` on the Webmail server instead, and do not disable `UseCSRFTokens` for this.
 
-## Client Setup
-Using your preferred HTTP client, you can make a request to the WorldClientAPI to authenticate a user.
+## The Sign-In Requests
 
-If [Session] UseCSRFToken=Yes in the `MDaemon\WorldClient\WorldClient.ini` file, then you need to make two requests to the server.
+This is what `intranet.html` does. Both requests are made from the Webmail server's own origin, so the paths are relative.
 
-The first request will create a login cookie to be sent with the authentication request.
+The first request creates a login cookie to be sent with the authentication request. `data` must be a unique string, such as a UUID, that you send again in the second request:
 
-The second request will be the authentication request.
-
-For example, in JavaScript do the following:
 ```javascript
-  const some_uuid = "data string that is a unique identifier";
+  // crypto.randomUUID() needs an HTTPS page; intranet.html has a getUuid() function that also works over HTTP
+  const some_uuid = crypto.randomUUID();
 
-  fetch(`https://mail.mywebmailsite.com/WorldClientAPI/settings/logon_settings=login_token&data=${some_uuid}`, {
-    method: "GET"
-  });
+  await fetch(`/WorldClientAPI/settings?logon_settings=login_token&data=${encodeURIComponent(some_uuid)}`);
 ```
-  `some_uuid` needs to be a unique string that's saved for the next request.
 
-  Make sure to save the cookies from the first request and send them with the second request if you're not using the browser.
+The second request is the authentication request:
 
 ```javascript
-  fetch("https://mail.mywebmailsite.com/WorldClientAPI/authenticate/basic/", {
+  const response = await fetch("/WorldClientAPI/authenticate/basic", {
     method: "POST",
     headers: {
       "Content-Type": "application/json"
@@ -48,62 +60,93 @@ For example, in JavaScript do the following:
       user: "user@mywebmailsite.com",
       password: "password",
       data: some_uuid,
-      terms_of_use_acknowledged: true, // if required
+      terms_of_use_acknowledged: true // required if the domain requires the Terms of Use
     })
-  }).then(res => res.json()).then(response => {
-
   });
-
+  const res = await response.json();
 ```
 
-Possible `response` values:
+Do not add a trailing slash to either path: the server does not match `/WorldClientAPI/authenticate/basic/`.
 
-#### User is authenticated, set the session and redirect to the webmail page /webmail/mail
-```
-  {
-    "authed": true,
-    "session": @string {session_id},
-    "csrf_token": @string, // base64 encoded token for POST, PUT, DELETE requests
-    "user": @string, // the users actual email address
-    "remembered": @boolean
-  }
-```
-#### User is almost authenticated, redirect to the Two Factor Auth page /webmail/2fa
-```
-  {
-    "authed": false,
-    "warning": "TwoFactorAuthRequired",
-    "token": @string,
-    "user": @string, // the users actual email address
-    "partial": @string // a partially obfuscated email address where the code is sent if the user has this configured
-  }
-```
-#### User is authenticted, redirect to the Two Factor Auth Setup page /webmail/2fasetup
+If you call the API from a program instead of a browser, keep the cookie from the first response and send it with the second request. The login token is tied to the client's IP address, so both requests must come from the same IP address.
+
+### Responses
+
+#### User is authenticated
+Store the session and open Webmail at `/webmail/mail`.
 ```
   {
     "authed": true,
     "session": @string,
     "csrf_token": @string, // base64 encoded token for POST, PUT, DELETE requests
-    "warning": "TwoFactorAuthSetupRequired",
-    "token": @string,
-    "user": @string // the users actual email address
+    "user": @string, // the user's actual email address
+    "name": @string // the user's full name
   }
 ```
-#### User is not authenticated, the user needs to change the password before sign-in
+#### User must enter a Two Factor Authentication code
+The Webmail page for this is `/webmail/2fa`.
 ```
   {
     "authed": false,
-    "warning": "OldPassword",
-    "token": @string
+    "warning": "TwoFactorAuthRequired",
+    "token": @string,
+    "user": @string, // the user's actual email address
+    "partial": @string, // a partially obfuscated email address where the code is sent, if the user has this configured
+    "has_authenticator": true // only when the user has an authenticator app set up
   }
 ```
+This is also the response when the password has expired and the user has Two Factor Authentication enabled. The code must be verified before the password can be changed.
+
+#### User is authenticated but must set up Two Factor Authentication
+The Webmail page for this is `/webmail/2fasetup`.
+```
+  {
+    "authed": true,
+    "session": @string,
+    "csrf_token": @string, // base64 encoded token for POST, PUT, DELETE requests
+    "name": @string,
+    "warning": "TwoFactorAuthSetupRequired",
+    "token": @string,
+    "user": @string, // the user's actual email address
+    "two_factor_email_expires": @number // how long an emailed code is valid; only when email codes are allowed
+  }
+```
+#### User is not authenticated: the password has expired and must be changed before sign-in
+The Webmail page for this is `/webmail/changepassword`.
+```
+  {
+    "warning": "OldPassword",
+    "token": @string,
+    "user": @string
+  }
+```
+If the user is not allowed to change their password, the response also has `"authed": false` and `"error": "NoEditPassword"`.
+
+#### Sign-in failed
+```
+  {
+    "authed": false,
+    "error": @string
+  }
+```
+Common `error` values:
+
+| Error | Meaning |
+|-------|---------|
+| `InvalidUserOrPassword` | Wrong email address or password, or the user does not exist |
+| `InvalidCSRFToken` | The login cookie from the first request was missing, or `data` did not match it |
+| `MustAcceptTermsOfUse` | The domain requires the Terms of Use and `terms_of_use_acknowledged` was not `true` |
+| `RemoteAccessDenied` | The user may not use Webmail from this location |
+| `UserDisabled` | The account is disabled |
+
+Some refusals, such as an IP address blocked by Dynamic Screening, are answered with an HTTP error status and no `error` value.
 
 ## Working Example
 
-Drop the `intranet.html` file from this repository into your MDaemon\WorldClient\HTML directory and use it as a starting point.
-It's located at [https://github.com/maemon-technologies/intranet-integration/blob/main/intranet.html](intranet.html)
+Drop the `intranet.html` file from this repository into your `MDaemon\WorldClient\HTML` directory and use it as a starting point.
+It's located at [https://github.com/mdaemon-technologies/intranet-integration/blob/main/intranet.html](intranet.html)
 
-To make use of the page, pass the `user` and `password` parameters to it from your intranet site like this:
+To make use of the page, open it from your intranet site and pass it the `user` and `password` parameters. Put them in the hash portion of the URL (after `#`): the browser does not send the hash to the server, so the credentials stay out of server and proxy logs. Encode each value with `encodeURIComponent` so that characters such as `&`, `+`, `%` and `#` survive.
 
 ```html
 
@@ -111,68 +154,48 @@ To make use of the page, pass the `user` and `password` parameters to it from yo
     function webmailSignIn() {
       const signInLink = document.getElementById("signInLink");
       // using whatever method you need in order to get the user and password
-      signInLink.href = "https://mail.mywebmailsite.com/intranet.html?user=user@mywebmailsite.com&password=password";
+      const user = "user@mywebmailsite.com";
+      const password = "password";
+      signInLink.href = "https://mail.mywebmailsite.com/intranet.html" +
+        "#user=" + encodeURIComponent(user) +
+        "&password=" + encodeURIComponent(password);
       signInLink.click();
     }
-
-
   </script>
 
   <button onclick="webmailSignIn()">Sign In</button>
   <a id="signInLink" target="_blank"></a>
 
 ```
-The `user` and `password` parameters will not remain in the URL for long, but they will be visible, so base64 encoding them or using encryption is recommended.
 
-Change the intranet.html file to decode or decrypt them before posting them to the WorldClientAPI server. 
+`intranet.html` also accepts the parameters in the query portion of the URL (`intranet.html?user=...&password=...`), but then they are sent to the server. It removes the parameters from the address bar and the browser history as soon as it has read them.
+
+### Encoding the parameters
+
+The parameters are still visible to anyone who can see the link, so encoding them, or better, encrypting them, is recommended. Change the `decodeValue` function in `intranet.html` to decode or decrypt them before they are posted to the WorldClient API.
+
+For example, to base64 encode them (this works for any characters, unlike `btoa` on its own):
 
 ```javascript
   // your file
-  const user = btoa("user@mywebmailsite.com");
-  const password = btoa("password");
+  function encodeValue(value) {
+    const bytes = new TextEncoder().encode(value);
+    return encodeURIComponent(btoa(String.fromCharCode(...bytes)));
+  }
+
+  signInLink.href = "https://mail.mywebmailsite.com/intranet.html" +
+    "#user=" + encodeValue(user) +
+    "&password=" + encodeValue(password);
 
 
   // in intranet.html
-  window.onload = function () {
-    let user = "", password = "";
-    if (document.location.search.includes("user")) {
-      user = document.location.search.split("user=")[1].split("&")[0];
-      user = atob(user);
-      document.getElementById("user").value = user;
-    }
-    if (document.location.search.includes("password")) {
-      password = document.location.search.split("password=")[1].split("&")[0];
-      password = atob(password);
-      document.getElementById("password").value = password;
-    }
-    if (user && password) {
-      SignIn(user, password);
-    }
-  };
+  function decodeValue(value) {
+    const bytes = Uint8Array.from(atob(value), (char) => char.charCodeAt(0));
+    return new TextDecoder().decode(bytes);
+  }
 ```
 
-An additional security measure that you could take is to use the hash portion of the URL to pass the `user` and `password` to `intranet.html` instead of the query portion, since the hash portion is not visible to the server. The file would need to be modified to get the `user` and `password` from the hash portion of the URL.
+### Limitations
 
-For example: 
-
-`https://mail.mywebmailsite.com/intranet.html#user=user@mywebmailsite.com&password=password`
-
-```javascript
-  window.onload = function () {
-    let user = "", password = "";
-    if (document.location.hash.includes("user")) {
-      user = document.location.hash.split("user=")[1].split("&")[0];
-      document..getElementById("user").value = user;
-    }
-    if (document.location.hash.includes("password")) {
-      password = document.location.hash.split("password=")[1].split("&")[0];
-      document.getElementById("password").value = password;
-    }
-    document.location.hash = "";
-    if (user && password) {
-      SignIn(user, password);
-    }
-  };
-```
-
-The sample `intranet.html` file does not have styling or handling of Two Factor Authentication, Change Password, or other features.
+- The sample `intranet.html` file does not have styling or handling of Two Factor Authentication, Change Password, or other features. When a sign-in needs one of these, it shows a message and a link to the Webmail sign-in page, where the user can sign in normally.
+- It tells the server that the user accepted the Terms of Use (`TERMS_OF_USE_ACKNOWLEDGED` in the file). If your domain requires the Terms of Use, show them on your intranet site before sending users to the page, or set the value to `false`.
